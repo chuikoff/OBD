@@ -59,6 +59,10 @@ data class ObdUiState(
     val hiddenReadings: Set<String> = emptySet(),
     /** «Сброс среднего расхода» (Профиль). */
     val fuelResetMode: com.chuikoff.obd.sensors.FuelResetMode = com.chuikoff.obd.sensors.FuelResetMode.MANUAL,
+    /** Live + persisted average fuel snapshot (always shown even while disconnected). */
+    val fuelTrip: com.chuikoff.obd.sensors.FuelTripSnapshot = com.chuikoff.obd.sensors.FuelTripSnapshot(),
+    /** Archived fuel periods («от — до») for [selectedProfile], newest first. */
+    val fuelHistory: List<com.chuikoff.obd.sensors.FuelHistoryEntry> = emptyList(),
     /** «Переподключиться» on «Показания» in progress. */
     val reconnecting: Boolean = false,
     val preferredTransport: TransportType = TransportType.CLASSIC_SPP,
@@ -184,6 +188,7 @@ class ObdController private constructor(private val app: Application) {
             publishLiveFromReadings(readings, connected = true)
             onPublished(readings)
             maybeSaveTrip()
+            refreshFuelSnapshot()
         }
         override fun tickFailed(message: String) {
             _ui.update {
@@ -195,6 +200,7 @@ class ObdController private constructor(private val app: Application) {
             }
             publishLive(connected = true, status = "ошибка опроса, переподключение…",
                 coolantC = null, cvtC = null, ambientC = null, ambientNote = null, cvtLockup = null, engine = null)
+            refreshFuelSnapshot()
             checkIgnition(ecuAnswered = false)
         }
         override suspend fun reconnect(attempt: Int, reason: String): Boolean = reconnectSameDevice(attempt, reason)
@@ -233,7 +239,9 @@ class ObdController private constructor(private val app: Application) {
         loadHidden()
         val fuelMode = com.chuikoff.obd.sensors.FuelResetMode.of(settingsPrefs.getString(K_FUEL_MODE, null))
         engineExtras.trip.mode = fuelMode
+        engineExtras.trip.onArchived = { entry -> onFuelArchived(entry) }
         _ui.update { it.copy(fuelResetMode = fuelMode) }
+        applyEngineProfile()
         switchTripProfile(_ui.value.selectedProfile.id)
         scope.launch {
             CvtDebugLog.entries.collect { list -> _ui.update { it.copy(cvtLog = list) } }
@@ -280,6 +288,7 @@ class ObdController private constructor(private val app: Application) {
         val outlander = _ui.value.selectedProfile.id == Poller.OUTLANDER_PROFILE_ID
         // only used without MAF (MAP estimate): Creta 1.6 MPI = 1.591 л
         engineExtras.displacementL = if (outlander) 2.0 else 1.591
+        engineExtras.preferMap = !outlander
         engineExtras.clusterTank = !outlander
     }
 
@@ -304,16 +313,63 @@ class ObdController private constructor(private val app: Application) {
 
 
     private fun tripKey(profileId: String) = "fuel_trip_$profileId"
+    private fun historyKey(profileId: String) = "fuel_history_$profileId"
 
     /** Saves the running average under its profile and loads the one of [profileId] (each car its own). */
     @Synchronized private fun switchTripProfile(profileId: String) {
-        if (tripProfileId == profileId) return
+        if (tripProfileId == profileId) {
+            loadFuelHistory(profileId)
+            refreshFuelSnapshot()
+            return
+        }
         saveTrip()
         val t = engineExtras.trip
         val saved = com.chuikoff.obd.sensors.FuelTrip.parse(settingsPrefs.getString(tripKey(profileId), null))
-        if (saved != null) t.restore(saved.first, saved.second, saved.third) else t.reset()
+        if (saved != null) t.restore(saved.first, saved.second, saved.third) else t.clearWithoutArchive()
         tripProfileId = profileId
         saveTrip()
+        loadFuelHistory(profileId)
+        refreshFuelSnapshot()
+    }
+
+    @Synchronized private fun loadFuelHistory(profileId: String) {
+        val list = com.chuikoff.obd.sensors.FuelHistory.parse(settingsPrefs.getString(historyKey(profileId), null))
+        engineExtras.lastArchivedAvg = list.firstOrNull()?.avgLPer100Km
+        _ui.update { it.copy(fuelHistory = list) }
+    }
+
+    @Synchronized private fun onFuelArchived(entry: com.chuikoff.obd.sensors.FuelHistoryEntry) {
+        val id = tripProfileId ?: _ui.value.selectedProfile.id
+        val cur = com.chuikoff.obd.sensors.FuelHistory.parse(settingsPrefs.getString(historyKey(id), null))
+        val next = com.chuikoff.obd.sensors.FuelHistory.prepend(cur, entry)
+        settingsPrefs.edit().putString(historyKey(id), com.chuikoff.obd.sensors.FuelHistory.serialize(next)).apply()
+        if (id == _ui.value.selectedProfile.id) {
+            engineExtras.lastArchivedAvg = next.firstOrNull()?.avgLPer100Km
+            _ui.update { it.copy(fuelHistory = next) }
+        }
+    }
+
+    fun deleteFuelHistoryEntry(entryId: Long) {
+        val id = _ui.value.selectedProfile.id
+        val cur = com.chuikoff.obd.sensors.FuelHistory.parse(settingsPrefs.getString(historyKey(id), null))
+        val next = cur.filterNot { it.id == entryId }
+        settingsPrefs.edit().putString(historyKey(id), com.chuikoff.obd.sensors.FuelHistory.serialize(next)).apply()
+        engineExtras.lastArchivedAvg = next.firstOrNull()?.avgLPer100Km
+        _ui.update { it.copy(fuelHistory = next) }
+        refreshFuelSnapshot()
+    }
+
+    fun clearFuelHistory() {
+        val id = _ui.value.selectedProfile.id
+        settingsPrefs.edit().remove(historyKey(id)).apply()
+        engineExtras.lastArchivedAvg = null
+        _ui.update { it.copy(fuelHistory = emptyList()) }
+        refreshFuelSnapshot()
+    }
+
+    private fun refreshFuelSnapshot() {
+        val connected = _ui.value.connectionState is ConnectionState.Connected
+        _ui.update { it.copy(fuelTrip = engineExtras.tripSnapshot(connected)) }
     }
 
     @Synchronized private fun saveTrip() {
@@ -326,16 +382,18 @@ class ObdController private constructor(private val app: Application) {
         if (System.currentTimeMillis() - tripSavedAtMs >= TRIP_SAVE_EVERY_MS) saveTrip()
     }
 
-    /** «Сбросить средний расход» (карточка → диагностика, и Профиль). */
+    /** «Сбросить средний расход» (карточка → история, диагностика, и Профиль). */
     fun resetFuelTrip() {
-        engineExtras.trip.reset()
+        engineExtras.trip.reset(reason = com.chuikoff.obd.sensors.FuelResetReason.MANUAL)
         saveTrip()
+        refreshFuelSnapshot()
     }
 
     fun setFuelResetMode(mode: com.chuikoff.obd.sensors.FuelResetMode) {
         settingsPrefs.edit().putString(K_FUEL_MODE, mode.name).apply()
         engineExtras.trip.mode = mode
         _ui.update { it.copy(fuelResetMode = mode) }
+        refreshFuelSnapshot()
     }
 
     /** «Переподключиться» (Показания): close the link to the same adapter and connect again. */
@@ -559,6 +617,7 @@ class ObdController private constructor(private val app: Application) {
                 )
             }
             publishLive(connected = false, status = "Подключение…")
+            refreshFuelSnapshot()
             try {
                 activeTransport?.disconnect()
                 var transport: ObdTransport
@@ -616,6 +675,7 @@ class ObdController private constructor(private val app: Application) {
                     )
                 }
                 publishLive(connected = true, status = "ELM327 готов")
+                refreshFuelSnapshot()
                 startMonitorService()
                 poller.start()
             } catch (e: CancellationException) {
@@ -647,6 +707,7 @@ class ObdController private constructor(private val app: Application) {
                     )
                 }
                 publishLive(connected = false, status = msg)
+                refreshFuelSnapshot()
             }
         }
     }
@@ -693,6 +754,7 @@ class ObdController private constructor(private val app: Application) {
                 )
             }
             publishLive(connected = false, status = "Отключено")
+            refreshFuelSnapshot()
         }
     }
 
@@ -981,6 +1043,7 @@ class ObdController private constructor(private val app: Application) {
             )
         }
         publishLive(connected = false, status = "Переподключение…")
+        refreshFuelSnapshot()
         return try {
             runCatching { activeTransport?.disconnect() }
             elm = null
@@ -1018,6 +1081,7 @@ class ObdController private constructor(private val app: Application) {
                 )
             }
             publishLive(connected = true, status = "ELM327 готов")
+            refreshFuelSnapshot()
             ignition.start(System.currentTimeMillis())
             startMonitorService()
             true
@@ -1055,6 +1119,7 @@ class ObdController private constructor(private val app: Application) {
             )
         }
         publishLive(connected = false, status = "Связь с адаптером потеряна")
+        refreshFuelSnapshot()
         stopMonitorService()
     }
 
@@ -1396,6 +1461,9 @@ class ObdController private constructor(private val app: Application) {
                 voltageArgb = byId(EngineExtras.ID_VOLTAGE)?.valueArgb,
                 rpmText = byId(EngineExtras.ID_RPM)?.displayText,
                 fuelText = byId(EngineExtras.ID_FUEL)?.displayText
+                    ?: if (EngineExtras.ID_FUEL !in hidden)
+                        engineExtras.trip.averagePer100?.let { String.format(java.util.Locale.US, "%.1f л/100км", it) }
+                    else null
             ).takeIf { it.voltageText != null || it.rpmText != null || it.fuelText != null }
         )
     }

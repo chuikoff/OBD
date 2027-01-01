@@ -73,13 +73,22 @@ class FuelTrip(private val maxGapMs: Long = 10_000, private val clock: () -> Lon
     /** When to start over by itself; default — only by the button. */
     @Volatile var mode: FuelResetMode = FuelResetMode.MANUAL
     @Volatile var zone: java.time.ZoneId = java.time.ZoneId.systemDefault()
+    /** Invoked on every reset when [km] >= [MIN_KM] so the period is archived in [FuelHistory]. */
+    @Volatile var onArchived: ((FuelHistoryEntry) -> Unit)? = null
 
     /** Called on every successful connection: no time gap is integrated; resets per [mode]. True if reset. */
     @Synchronized fun onConnect(nowMs: Long = clock()): Boolean {
         lastMs = null
-        val r = mode == FuelResetMode.EACH_CONNECT || dayChanged(nowMs)
-        if (r) reset(nowMs)
-        return r
+        val reason = when {
+            mode == FuelResetMode.EACH_CONNECT -> FuelResetReason.CONNECT
+            dayChanged(nowMs) -> FuelResetReason.DAILY
+            else -> null
+        }
+        if (reason != null) {
+            reset(nowMs, reason)
+            return true
+        }
+        return false
     }
 
     private fun dayChanged(nowMs: Long): Boolean =
@@ -93,8 +102,24 @@ class FuelTrip(private val maxGapMs: Long = 10_000, private val clock: () -> Lon
     /** «liters;km;startedAtMs» for SharedPreferences. */
     @Synchronized fun serialize(): String = "$liters;$km;$startedAtMs"
 
+    @Synchronized fun snapshot(
+        lastArchivedAvg: Double? = null,
+        instantText: String? = null,
+        tankLiters: Double? = null,
+        liveNote: String? = null
+    ): FuelTripSnapshot = FuelTripSnapshot(
+        liters = liters,
+        km = km,
+        startedAtMs = startedAtMs,
+        mode = mode,
+        lastArchivedAvg = lastArchivedAvg,
+        instantText = instantText,
+        tankLiters = tankLiters,
+        liveNote = liveNote
+    )
+
     @Synchronized fun add(nowMs: Long, lph: Double, kmh: Int?) {
-        if (dayChanged(nowMs)) reset(nowMs)
+        if (dayChanged(nowMs)) reset(nowMs, FuelResetReason.DAILY)
         val prev = lastMs
         lastMs = nowMs
         if (prev == null || kmh == null) return
@@ -108,7 +133,29 @@ class FuelTrip(private val maxGapMs: Long = 10_000, private val clock: () -> Lon
     /** L/100 km, or null until [MIN_KM] driven. */
     val averagePer100: Double? @Synchronized get() = if (km >= MIN_KM) liters / km * 100.0 else null
 
-    @Synchronized fun reset(nowMs: Long = clock()) { liters = 0.0; km = 0.0; lastMs = null; startedAtMs = nowMs }
+    /** Archives the completed period if [km] >= [MIN_KM], then starts a fresh period at [nowMs]. */
+    @Synchronized fun reset(
+        nowMs: Long = clock(),
+        reason: FuelResetReason = FuelResetReason.MANUAL
+    ): FuelHistoryEntry? {
+        val archived = if (km >= MIN_KM) {
+            FuelHistoryEntry(
+                id = nowMs,
+                startedAtMs = startedAtMs,
+                endedAtMs = nowMs,
+                distanceKm = km,
+                fuelLiters = liters,
+                reason = reason
+            ).also { onArchived?.invoke(it) }
+        } else null
+        liters = 0.0; km = 0.0; lastMs = null; startedAtMs = nowMs
+        return archived
+    }
+
+    /** Resets state without archiving (used when switching to a profile that has no saved trip yet). */
+    @Synchronized fun clearWithoutArchive(nowMs: Long = clock()) {
+        liters = 0.0; km = 0.0; lastMs = null; startedAtMs = nowMs
+    }
 
     companion object {
         const val MIN_KM = 1.0
@@ -179,6 +226,14 @@ class EngineExtras {
 
     /** Engine displacement for the MAP estimate when there is no MAF (set per profile). */
     @Volatile var displacementL = 1.6
+    /** True on Creta (no MAF): when supported PIDs failed to read, poll MAP/IAT/RPM instead of 0110. */
+    @Volatile var preferMap = false
+    /** Latest archived average for the active profile, shown while current period < 1 km. */
+    @Volatile var lastArchivedAvg: Double? = null
+    @Volatile var lastInstantText: String? = null
+        private set
+    @Volatile var lastFuelLiveNote: String? = null
+        private set
 
     val trip = FuelTrip()
 
@@ -193,9 +248,21 @@ class EngineExtras {
         this.supported = supported
         hidden.clear(); noData.clear()
         lastRpm = null; lastKmh = null
+        lastInstantText = null; lastFuelLiveNote = null
         // trip: kept across connections, the controller applies the reset mode (FuelTrip.onConnect)
         tankLiters = null; tankMs = 0L
     }
+
+    fun tripSnapshot(connected: Boolean): FuelTripSnapshot = trip.snapshot(
+        lastArchivedAvg = lastArchivedAvg,
+        instantText = if (connected) lastInstantText else null,
+        tankLiters = tankLiters,
+        liveNote = when {
+            !connected -> "нет связи"
+            lastFuelLiveNote != null -> lastFuelLiveNote
+            else -> null
+        }
+    )
 
     private fun hasMaf(s: Set<Int>?) = s?.contains(0x10) == true
     private fun hasMap(s: Set<Int>?) = s != null && 0x0B in s && 0x0C in s && 0x0F in s
@@ -220,9 +287,13 @@ class EngineExtras {
     /** Sensors to poll now (supported and not hidden), in card order. */
     fun sensors(): List<SensorDefinition> {
         val off = hidden + (userHidden - ID_FUEL)
-        val s = supported ?: return listOf(voltage).filter { it.id !in off } // ATRV works without PID list
+        val s = supported
+        if (s == null) {
+            // Even if 0100/0120/0140 failed, keep polling voltage (ATRV) and fuel (MAF / MAP fallback).
+            return listOf(voltage, fuel).filter { it.id !in off }
+        }
         return all.filter {
-            (it.pid == null || it.pid in s || (it.id == ID_FUEL && hasMap(s))) && it.id !in off
+            (it.pid == null || it.pid in s || (it.id == ID_FUEL && (hasMap(s) || preferMap))) && it.id !in off
         }
     }
 
@@ -236,7 +307,8 @@ class EngineExtras {
         override suspend fun read(client: Elm327Client): SensorReading = try {
             runCatching { client.restoreEngineEcuFilter() }
             block(client).also { r ->
-                if (r.value == null) {
+                // Never auto-hide the average fuel card: persisted average must stay visible even on poll misses.
+                if (r.value == null && id != ID_FUEL) {
                     val n = (noData[id] ?: 0) + 1
                     noData[id] = n
                     if (n >= MAX_NO_DATA) hidden += id
@@ -288,7 +360,13 @@ class EngineExtras {
     }
 
     private suspend fun readFuel(c: Elm327Client): SensorReading {
-        val viaMaf = hasMaf(supported) || !hasMap(supported)
+        val s = supported
+        val viaMaf = when {
+            s == null -> !preferMap
+            hasMaf(s) -> true
+            hasMap(s) -> false
+            else -> !preferMap
+        }
         val raws = mutableListOf<String>()
         var maf: Double? = null
         var src = ""
@@ -320,21 +398,39 @@ class EngineExtras {
             }
         }
         val rawAll = raws.joinToString(" | ")
-        if (maf == null) return reading(fuel, null, null, rawAll, note = src)
+        val since = " · с " + java.text.SimpleDateFormat("dd.MM HH:mm", Locale.US).format(java.util.Date(trip.startedAtMs))
+        val tank = tankLiters?.let { String.format(Locale.US, " · в баке %.1f л", it) } ?: ""
+        if (maf == null) {
+            lastInstantText = null
+            lastFuelLiveNote = "нет данных сейчас"
+            val avg = trip.averagePer100
+            val text = avg?.let { String.format(Locale.US, "%.1f л/100км", it) } ?: "копится…"
+            val prev = lastArchivedAvg?.let { String.format(Locale.US, " · прошлый %.1f", it) } ?: ""
+            val status = if (avg != null)
+                String.format(Locale.US, "нет данных сейчас · %.1f км · %.2f л", trip.km, trip.liters) + since + tank
+            else String.format(Locale.US, "нет данных сейчас · пройдено %.1f км%s", trip.km, prev) + since + tank
+            return reading(
+                fuel, avg ?: 0.0, text, rawAll,
+                note = "Средний с последнего сброса (${trip.mode.titleRu.lowercase()}): сохранённые данные ($src сейчас не ответил)",
+                error = "Нет данных сейчас ($src)"
+            ).copy(statusLine = status)
+        }
         val lph = EngineMath.litersPerHour(maf)
         val kmh = speed()
         trip.add(System.currentTimeMillis(), lph, kmh)
         val per100 = EngineMath.litersPer100km(lph, kmh)
         val instant = if (per100 != null) String.format(Locale.US, "%.1f л/100км", per100)
         else String.format(Locale.US, "%.1f л/ч", lph)
+        lastInstantText = instant
+        lastFuelLiveNote = null
         if (clusterTank && System.currentTimeMillis() - tankMs > TANK_EVERY_MS) readTank(c)
-        val tank = tankLiters?.let { String.format(Locale.US, " · в баке %.1f л", it) } ?: ""
+        val tankNow = tankLiters?.let { String.format(Locale.US, " · в баке %.1f л", it) } ?: ""
         val avg = trip.averagePer100
         val text = avg?.let { String.format(Locale.US, "%.1f л/100км", it) } ?: "копится…"
-        val since = " · с " + java.text.SimpleDateFormat("dd.MM HH:mm", Locale.US).format(java.util.Date(trip.startedAtMs))
+        val prev = lastArchivedAvg?.let { String.format(Locale.US, " · прошлый %.1f", it) } ?: ""
         val status = if (avg != null)
-            String.format(Locale.US, "сейчас %s · %.1f км · %.2f л", instant, trip.km, trip.liters) + since + tank
-        else String.format(Locale.US, "средний после 1 км: пройдено %.1f км · сейчас %s", trip.km, instant) + since + tank
+            String.format(Locale.US, "сейчас %s · %.1f км · %.2f л", instant, trip.km, trip.liters) + since + tankNow
+        else String.format(Locale.US, "средний после 1 км: пройдено %.1f км · сейчас %s%s", trip.km, instant, prev) + since + tankNow
         return reading(
             fuel, avg ?: (per100 ?: lph), text, rawAll,
             note = "Средний с последнего сброса (${trip.mode.titleRu.lowercase()}): литры ÷ км. Литры по $src: бензин, AFR 14.7, 0.745 кг/л — ориентировочно" +

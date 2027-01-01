@@ -24,11 +24,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.unit.dp
 import com.chuikoff.obd.ui.screens.ConnectScreen
 import com.chuikoff.obd.ui.screens.DiagnosticsScreen
+import com.chuikoff.obd.ui.screens.FuelHistoryScreen
 import com.chuikoff.obd.ui.screens.PassportScreen
 import com.chuikoff.obd.ui.screens.ProfileScreen
 import com.chuikoff.obd.ui.screens.ReadingsScreen
+import com.chuikoff.obd.ui.theme.CockpitColors
 import com.chuikoff.obd.ui.theme.ObdTheme
 import com.chuikoff.obd.viewmodel.ObdController
 import com.chuikoff.obd.connection.AutoTrigger
@@ -95,14 +100,28 @@ class MainActivity : ComponentActivity() {
 fun ObdApp(vm: ObdController, onEnsurePermissions: () -> Unit = {}) {
     val state by vm.ui.collectAsState()
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    var showFuelHistory by rememberSaveable { mutableStateOf(false) }
+
+    val navColors = NavigationBarItemDefaults.colors(
+        selectedIconColor = CockpitColors.Emerald,
+        selectedTextColor = CockpitColors.Emerald,
+        indicatorColor = CockpitColors.EmeraldBg,
+        unselectedIconColor = CockpitColors.TextMuted,
+        unselectedTextColor = CockpitColors.TextMuted
+    )
 
     Scaffold(
+        containerColor = CockpitColors.Bg,
         bottomBar = {
-            NavigationBar {
+            NavigationBar(
+                containerColor = CockpitColors.NavBg,
+                tonalElevation = 0.dp
+            ) {
                 NavigationBarItem(
                     alwaysShowLabel = true,
-                    selected = tab == 0,
-                    onClick = { tab = 0 },
+                    selected = tab == 0 && !showFuelHistory,
+                    colors = navColors,
+                    onClick = { showFuelHistory = false; tab = 0 },
                     icon = { Icon(painterResource(R.drawable.ic_bluetooth), contentDescription = null) },
                     label = {
                         Text("Подключ.", fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Visible, letterSpacing = 0.sp)
@@ -110,8 +129,9 @@ fun ObdApp(vm: ObdController, onEnsurePermissions: () -> Unit = {}) {
                 )
                 NavigationBarItem(
                     alwaysShowLabel = true,
-                    selected = tab == 1,
-                    onClick = { tab = 1 },
+                    selected = tab == 1 || showFuelHistory,
+                    colors = navColors,
+                    onClick = { showFuelHistory = false; tab = 1 },
                     icon = { Icon(painterResource(R.drawable.ic_speed), contentDescription = null) },
                     label = {
                         Text("Показания", fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Visible, letterSpacing = 0.sp)
@@ -119,8 +139,9 @@ fun ObdApp(vm: ObdController, onEnsurePermissions: () -> Unit = {}) {
                 )
                 NavigationBarItem(
                     alwaysShowLabel = true,
-                    selected = tab == 2,
-                    onClick = { tab = 2 },
+                    selected = tab == 2 && !showFuelHistory,
+                    colors = navColors,
+                    onClick = { showFuelHistory = false; tab = 2 },
                     icon = { Icon(painterResource(R.drawable.ic_build), contentDescription = null) },
                     label = {
                         Text("Ошибки", fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Visible, letterSpacing = 0.sp)
@@ -128,8 +149,9 @@ fun ObdApp(vm: ObdController, onEnsurePermissions: () -> Unit = {}) {
                 )
                 NavigationBarItem(
                     alwaysShowLabel = true,
-                    selected = tab == 3,
-                    onClick = { tab = 3 },
+                    selected = tab == 3 && !showFuelHistory,
+                    colors = navColors,
+                    onClick = { showFuelHistory = false; tab = 3 },
                     icon = { Icon(painterResource(R.drawable.ic_badge), contentDescription = null) },
                     label = {
                         Text("Авто", fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Visible, letterSpacing = 0.sp)
@@ -137,8 +159,9 @@ fun ObdApp(vm: ObdController, onEnsurePermissions: () -> Unit = {}) {
                 )
                 NavigationBarItem(
                     alwaysShowLabel = true,
-                    selected = tab == 4,
-                    onClick = { tab = 4 },
+                    selected = tab == 4 && !showFuelHistory,
+                    colors = navColors,
+                    onClick = { showFuelHistory = false; tab = 4 },
                     icon = { Icon(painterResource(R.drawable.ic_directions_car), contentDescription = null) },
                     label = {
                         Text("Профиль", fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Visible, letterSpacing = 0.sp)
@@ -148,7 +171,15 @@ fun ObdApp(vm: ObdController, onEnsurePermissions: () -> Unit = {}) {
         }
     ) { padding ->
         androidx.compose.foundation.layout.Box(Modifier.padding(padding)) {
-            when (tab) {
+            if (showFuelHistory) {
+                FuelHistoryScreen(
+                    state = state,
+                    onBack = { showFuelHistory = false },
+                    onResetTrip = vm::resetFuelTrip,
+                    onDeleteEntry = vm::deleteFuelHistoryEntry,
+                    onClearHistory = vm::clearFuelHistory
+                )
+            } else when (tab) {
                 0 -> ConnectScreen(
                     state = state,
                     onTransport = vm::setTransport,
@@ -169,7 +200,8 @@ fun ObdApp(vm: ObdController, onEnsurePermissions: () -> Unit = {}) {
                     onShareDiag = vm::shareDiagnostics,
                     onResetFuelTrip = vm::resetFuelTrip,
                     onSetHidden = vm::setReadingHidden,
-                    onReconnect = vm::reconnectNow
+                    onReconnect = vm::reconnectNow,
+                    onOpenFuelHistory = { showFuelHistory = true }
                 )
                 2 -> DiagnosticsScreen(
                     state = state,
@@ -190,7 +222,8 @@ fun ObdApp(vm: ObdController, onEnsurePermissions: () -> Unit = {}) {
                     onAutoConnect = vm::setAutoConnect,
                     onAutoConnectBluetooth = vm::setAutoConnectOnBluetooth,
                     onFuelResetMode = vm::setFuelResetMode,
-                    onResetFuelTrip = vm::resetFuelTrip
+                    onResetFuelTrip = vm::resetFuelTrip,
+                    onOpenFuelHistory = { showFuelHistory = true }
                 )
             }
         }

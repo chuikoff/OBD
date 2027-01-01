@@ -62,7 +62,7 @@ class EngineExtrasTest {
     @Test fun onlySupportedCardsAreShown() {
         val x = EngineExtras()
         x.reset(null)
-        assertEquals(listOf(EngineExtras.ID_VOLTAGE), x.sensors().map { it.id }) // ATRV needs no PID list
+        assertEquals(listOf(EngineExtras.ID_VOLTAGE, EngineExtras.ID_FUEL), x.sensors().map { it.id }) // ATRV + fuel work without PID list
         x.reset(setOf(0x0C, 0x10))
         assertEquals(listOf(EngineExtras.ID_VOLTAGE, EngineExtras.ID_RPM, EngineExtras.ID_FUEL), x.sensors().map { it.id })
         x.reset(setOf(0x04, 0x0C, 0x10, 0x42))

@@ -39,7 +39,8 @@ fun ProfileScreen(
     onAutoConnect: (Boolean) -> Unit = {},
     onAutoConnectBluetooth: (Boolean) -> Unit = {},
     onFuelResetMode: (com.chuikoff.obd.sensors.FuelResetMode) -> Unit = {},
-    onResetFuelTrip: () -> Unit = {}
+    onResetFuelTrip: () -> Unit = {},
+    onOpenFuelHistory: () -> Unit = {}
 ) {
     Column(
         Modifier
@@ -89,7 +90,7 @@ fun ProfileScreen(
         Spacer(Modifier.height(16.dp))
         AutoConnectCard(state, onAutoConnect, onAutoConnectBluetooth)
         Spacer(Modifier.height(16.dp))
-        FuelResetCard(state, onFuelResetMode, onResetFuelTrip)
+        FuelResetCard(state, onFuelResetMode, onResetFuelTrip, onOpenFuelHistory)
         Spacer(Modifier.height(24.dp))
     }
 }
@@ -184,7 +185,8 @@ private fun AutoConnectCard(state: ObdUiState, onAuto: (Boolean) -> Unit, onAuto
 private fun FuelResetCard(
     state: ObdUiState,
     onMode: (com.chuikoff.obd.sensors.FuelResetMode) -> Unit,
-    onReset: () -> Unit
+    onReset: () -> Unit,
+    onOpenHistory: () -> Unit
 ) {
     var confirm by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
@@ -207,14 +209,21 @@ private fun FuelResetCard(
                     }, style = MaterialTheme.typography.bodyMedium)
                 }
             }
-            OutlinedButton(onClick = { confirm = true }) { Text("Сбросить средний расход сейчас") }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = onOpenHistory, modifier = Modifier.fillMaxWidth()) {
+                Text("История расхода (${state.fuelHistory.size}) ›")
+            }
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = { confirm = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("Сбросить средний расход сейчас")
+            }
         }
     }
     if (confirm) {
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { confirm = false },
             title = { Text("Сбросить средний расход?") },
-            text = { Text("Накопленные километры и литры для «${state.selectedProfile.displayNameRu}» обнулятся.") },
+            text = { Text("Если пройдено от 1 км, период сохранится в историю расхода для «${state.selectedProfile.displayNameRu}», и начнётся новый отсчёт.") },
             confirmButton = { TextButton(onClick = { confirm = false; onReset() }) { Text("Сбросить") } },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } }
         )
